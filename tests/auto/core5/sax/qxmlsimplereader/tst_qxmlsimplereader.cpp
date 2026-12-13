@@ -14,6 +14,8 @@
 #include <qbuffer.h>
 #include "parser/parser.h"
 
+#include <limits>
+
 static const char *const inputString = "<!DOCTYPE inferno [<!ELEMENT inferno (circle+)><!ELEMENT circle (#PCDATA)>]><inferno><circle /><circle /></inferno>";
 static const char *const refString = "setDocumentLocator(locator={columnNumber=1, lineNumber=1})\nstartDocument()\nstartDTD(name=\"inferno\", publicId=\"\", systemId=\"\")\nendDTD()\nstartElement(namespaceURI=\"\", localName=\"inferno\", qName=\"inferno\", atts=[])\nstartElement(namespaceURI=\"\", localName=\"circle\", qName=\"circle\", atts=[])\nendElement(namespaceURI=\"\", localName=\"circle\", qName=\"circle\")\nstartElement(namespaceURI=\"\", localName=\"circle\", qName=\"circle\", atts=[])\nendElement(namespaceURI=\"\", localName=\"circle\", qName=\"circle\")\nendElement(namespaceURI=\"\", localName=\"inferno\", qName=\"inferno\")\nendDocument()\n";
 
@@ -131,6 +133,16 @@ class tst_QXmlSimpleReader : public QObject
         void deepElementNesting();
         void deepElementNestingIncremental_data();
         void deepElementNestingIncremental();
+
+        void valueLongerThanIntMaxDoesNotCrash();
+
+        void entityExpansionLimit_data();
+        void entityExpansionLimit();
+        void entityExpansionLimitEntityResolver_data();
+        void entityExpansionLimitEntityResolver();
+
+        void entityExpansionProperty_data();
+        void entityExpansionProperty();
 
     private:
         static QDomDocument fromByteArray(const QString &title, const QByteArray &ba, bool *ok);
@@ -785,7 +797,9 @@ void tst_QXmlSimpleReader::dtdRecursionLimit()
         xmlReader.setDeclHandler(&handler);
         xmlReader.setErrorHandler(&handler);
         QVERIFY(!xmlReader.parse(&source));
-        QCOMPARE(handler.recursionCount, 2);
+        // The entity sizes are checked when the entities are expanded, so all
+        // four entities are declared before the expansion in the attribute fails.
+        QCOMPARE(handler.recursionCount, 4);
     }
 }
 
@@ -961,6 +975,577 @@ void tst_QXmlSimpleReader::deepElementNestingIncremental()
     QVERIFY(handler.errorMessage.isEmpty());
     QCOMPARE(handler.maxDepth, expectedDepth);
     QCOMPARE(handler.depth, 0);
+}
+
+void tst_QXmlSimpleReader::valueLongerThanIntMaxDoesNotCrash()
+{
+    if constexpr (QT_POINTER_SIZE == 4)
+        QSKIP("An allocated QString does not fit into a 32 bit address space.");
+
+    if (qgetenv("QTEST_ENVIRONMENT").split(' ').contains("ci"))
+        QSKIP("Too slow and consumes at least 4 GiB of memory - skipping on CI.");
+
+
+    // Serves prefix + runLength copies of runChar + suffix in chunks to avoid
+    // storing a multi-Gb input
+    class RepeatedRunDevice : public QIODevice
+    {
+    public:
+        RepeatedRunDevice(const QByteArray &prefix, qint64 runLength, const QByteArray &suffix,
+                          char runChar = 'a')
+            : m_prefix(prefix), m_suffix(suffix), m_runLength(runLength), m_runChar(runChar)
+        {
+        }
+
+        qint64 size() const override { return m_prefix.size() + m_runLength + m_suffix.size(); }
+
+    protected:
+        qint64 readData(char *data, qint64 maxSize) override
+        {
+            const qint64 runStart = m_prefix.size();
+            const qint64 suffixStart = runStart + m_runLength;
+            qint64 offset = pos();
+            qint64 written = 0;
+
+            while (written < maxSize && offset < size()) {
+                const char *source = nullptr;
+                qint64 available = 0;
+                if (offset < runStart) {
+                    source = m_prefix.constData() + offset;
+                    available = runStart - offset;
+                } else if (offset < suffixStart) {
+                    available = suffixStart - offset;
+                } else {
+                    source = m_suffix.constData() + (offset - suffixStart);
+                    available = size() - offset;
+                }
+
+                const qint64 chunk = qMin(available, maxSize - written);
+                if (source)
+                    memcpy(data + written, source, chunk);
+                else
+                    memset(data + written, m_runChar, chunk);
+                written += chunk;
+                offset += chunk;
+            }
+
+            return written;
+        }
+
+        qint64 writeData(const char *, qint64) override { return -1; }
+
+    private:
+        QByteArray m_prefix;
+        QByteArray m_suffix;
+        qint64 m_runLength;
+        char m_runChar;
+    };
+
+    class CharacterCountingHandler : public QXmlDefaultHandler
+    {
+    public:
+        bool characters(const QString &ch) override
+        {
+            characterCount += ch.size();
+            return true;
+        }
+
+        bool fatalError(const QXmlParseException &exception) override
+        {
+            errorMessage = exception.message();
+            return false;
+        }
+
+        qsizetype characterCount = 0;
+        QString errorMessage;
+    };
+
+    // The buffer is flushed every 256 characters, so a handful of characters
+    // past INT_MAX is enough to be sure the boundary is crossed.
+    constexpr auto runLength = std::numeric_limits<int>::max() + qint64{10};
+
+    CharacterCountingHandler handler;
+    QXmlSimpleReader reader;
+    reader.setContentHandler(&handler);
+    reader.setErrorHandler(&handler);
+
+    QT_TRY {
+        RepeatedRunDevice device("<d>", runLength, "</d>");
+        QVERIFY(device.open(QIODevice::ReadOnly));
+        QXmlInputSource source(&device);
+        QVERIFY2(reader.parse(source), qPrintable(handler.errorMessage));
+        QCOMPARE(handler.characterCount, runLength);
+    } QT_CATCH (const std::bad_alloc &) {
+        QSKIP("Not enough memory to accumulate INT_MAX characters.");
+    }
+}
+
+constexpr qsizetype EntityCharacterLimit = 4096;
+
+void tst_QXmlSimpleReader::entityExpansionLimit_data()
+{
+    QTest::addColumn<QByteArray>("xml");
+
+    constexpr qsizetype OversizedLiteralSize = EntityCharacterLimit + 1;
+    constexpr qsizetype ExpandedSize = 16 * EntityCharacterLimit;
+
+    // Literal entity in content is larger than the expansion limit
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e '" + QByteArray(OversizedLiteralSize, 'A') + "'>]>"
+                "<d>&e;</d>";
+
+        QTest::newRow("literal_entity_in_content") << xml;
+    }
+
+    // Literal entity in attribute value is larger than the expansion limit
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e '" + QByteArray(OversizedLiteralSize, 'A') + "'>]>"
+                "<d a='&e;'/>";
+
+        QTest::newRow("literal_entity_in_attribute_value") << xml;
+    }
+
+    constexpr qsizetype NestedReferences = 2;
+
+    // e2 references e1 multiple times. The total expanded size of e2 exceeds the limit.
+    // e2 is used in the content.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e1 '" + QByteArray(EntityCharacterLimit, 'A') + "'>"
+                "<!ENTITY e2 '" + QByteArray("&e1;").repeated(NestedReferences) + "'>]>"
+                "<d>&e2;</d>";
+
+        QTest::newRow("two_declarations_in_content") << xml;
+    }
+
+    // e2 references e1 multiple times. The total expanded size of e2 exceeds the limit.
+    // e2 is used in the attribute value.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e1 '" + QByteArray(EntityCharacterLimit, 'A') + "'>"
+                "<!ENTITY e2 '" + QByteArray("&e1;").repeated(NestedReferences) + "'>]>"
+                "<d a='&e2;'/>";
+
+        QTest::newRow("two_declarations_in_attribute_value") << xml;
+    }
+
+    constexpr qsizetype ChainReferences = 2;
+    constexpr qsizetype ChainLiteralSize = EntityCharacterLimit / 4;
+
+    // The entities are declared in the reverse order. Verifies that we properly
+    // re-evaluate the expanded sizes once new entities are parsed.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d ["
+                "<!ENTITY e4 '" + QByteArray("&e3;").repeated(ChainReferences) + "'>"
+                "<!ENTITY e3 '" + QByteArray("&e2;").repeated(ChainReferences) + "'>"
+                "<!ENTITY e2 '" + QByteArray("&e1;").repeated(ChainReferences) + "'>"
+                "<!ENTITY e1 '" + QByteArray(ChainLiteralSize, 'A') + "'>"
+                "]><d>&e4;</d>";
+
+        QTest::newRow("reverse_declaration_order") << xml;
+    }
+
+    // Parameter entity with oversized literal size
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY % a '" + QByteArray(OversizedLiteralSize, 'A') + "'>"
+                "<!ENTITY % b '%a;'>"
+                "]><d/>";
+
+        QTest::newRow("parameter_entity_in_DTD") << xml;
+    }
+
+    // Parameter entity b references parameter entity a multiple times. The total
+    // expanded size of b exceeds the limit.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY % a '" + QByteArray(EntityCharacterLimit, 'A') + "'>"
+                "<!ENTITY % b '"
+                + QByteArray("%a;").repeated(ExpandedSize / EntityCharacterLimit)
+                + "'>]><d/>";
+
+        QTest::newRow("parameter_entity_run_in_DTD") << xml;
+    }
+
+    // Same as above, but the parameter entity b expands into a huge string in
+    // memory. Needed to test that we properly limit the expansion while
+    // substituting parameter entites, rather than check the full size of expanded
+    // string afterwards.
+    {
+        constexpr qsizetype RunawayReferences = 1'000'000;
+
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY % a '" + QByteArray(EntityCharacterLimit, 'A') + "'>"
+                "<!ENTITY % b '"
+                + QByteArray("%a;").repeated(RunawayReferences)
+                + "'>]><d/>";
+
+        QTest::newRow("parameter_entity_run_in_DTD_huge_expansion") << xml;
+    }
+
+    // Entity e references parameter entity a multiple times. The total expanded
+    // size of e exceeds the limit, and parameter entity a itself exceeds the limit.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY % a '" + QByteArray(OversizedLiteralSize, 'A') + "'>"
+                "<!ENTITY e '"
+                + QByteArray("%a;").repeated(ExpandedSize / OversizedLiteralSize)
+                +"'>]><d/>";
+
+        QTest::newRow("parameter_entity_in_entity_value") << xml;
+    }
+
+    // The parameter entity a has references to general entity e1 in its value.
+    // The expansion limit is exceeded only when the parameter entity a is used
+    // in another general entity e2.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e1 '" + QByteArray(EntityCharacterLimit, 'A') + "'>"
+                "<!ENTITY % a '" + QByteArray("&e1;").repeated(NestedReferences) + "'>"
+                "<!ENTITY e2 '%a;'>]>"
+                "<d>&e2;</d>";
+
+        QTest::newRow("entity_refs_in_parameter_entity") << xml;
+    }
+
+    // The character reference "&#37;" is expanded to '%' when the value of the
+    // parameter entity b is parsed, so b is stored as "%a;%a;", and fits into
+    // the limit. When b is included in the DTD, its value is parsed again, and
+    // every "%a;" includes the value of a. The parameter entity a contains
+    // only spaces, so that it can be included in the DTD.
+    // The expansion limit is exceeded once b is included in the DTD.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY % a '" + QByteArray(EntityCharacterLimit, ' ') + "'>"
+                "<!ENTITY % b '" + QByteArray("&#37;a;").repeated(NestedReferences) + "'>"
+                "%b;]><d/>";
+
+        QTest::newRow("parameter_entity_char_ref_in_DTD") << xml;
+    }
+
+    // The parameter entity p contains an ATTLIST declaration with references to
+    // the general entity e in the default value. The references are bypassed
+    // when p is declared, so p fits into the limit. When p is included in the
+    // DTD, the default value is parsed, and the references to e are expanded.
+    // The expansion limit is exceeded once p is included in the DTD.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e '" + QByteArray(EntityCharacterLimit, 'A') + "'>"
+                "<!ENTITY % p \"<!ATTLIST d a CDATA '"
+                + QByteArray("&e;").repeated(NestedReferences) + "'>\">"
+                "%p;]><d/>";
+
+        QTest::newRow("general_entity_in_parameter_entity_in_DTD") << xml;
+    }
+
+    // Expansion of standard XML entities.
+    // e1 contains multiple &amp; references, but fits into EntityCharacterLimit.
+    // e2 is a repetition of e1 that exceeds the limit.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e1 '"
+                + QByteArray("&amp;").repeated(EntityCharacterLimit / 5) + "'>"
+                "<!ENTITY e2 '" + QByteArray("&e1;").repeated(NestedReferences) + "'>]>"
+                "<d>&e2;</d>";
+
+        QTest::newRow("standard_entities") << xml;
+    }
+
+    // Expansion of numeric character references.
+    // The string "&#38;#65;" is first transformed into "&#65;" (when &#38; is
+    // parsed as '&'), and that value is only replaced with 'A' in content.
+    // e1 contains multiple "&#38;#65;" entries, but fits into
+    // EntityCharacterLimit.
+    // e2 is a repetition of e1 that exceeds the limit.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e1 '"
+                + QByteArray("&#38;#65;").repeated(EntityCharacterLimit / 5) + "'>"
+                "<!ENTITY e2 '" + QByteArray("&e1;").repeated(NestedReferences) + "'>]>"
+                "<d>&e2;</d>";
+
+        QTest::newRow("numeric_character_references") << xml;
+    }
+
+    // Expansion with unresolved entity.
+    // The entity e1 contains EntityCharacterLimit valid characters + a reference
+    // to an unknown entity u.
+    // The entity e2 simply uses e1.
+    // e1 itself already exceeds the limit, because an unknown entity reference
+    // is treated as a literal.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e1 '"
+                + QByteArray(EntityCharacterLimit, 'A') + "&u;'>"
+                "<!ENTITY e2 '&e1;'>]>"
+                "<d>&e2;</d>";
+
+        QTest::newRow("unknown_entity") << xml;
+    }
+
+    // Expansion with unresolved entity in ATTLIST.
+    // The entity e1 contains (EntityCharacterLimit - 3) characters + a reference
+    // to an unknown entity u. So, it's fine on its own.
+    // The entity e2 references e1 twice, so it exceeds the limit.
+    // The ATTLIST expands entity e2.
+    // The test should fail during the e2 entity expansion in ATTLIST, so the
+    // attributeDecl() callback of the handler should never be called.
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e1 '"
+                + QByteArray(EntityCharacterLimit - 3, 'A') + "&u;'>"
+                "<!ENTITY e2 '&e1;&e1;'>"
+                "<!ATTLIST d a CDATA '&e2;'>"
+                "]><d/>";
+
+        QTest::newRow("unknown_entity_in_attlist") << xml;
+    }
+
+    // Expansion when one of the entities contains an empty value.
+    // Verifies that this empty value does not invalidate the calculations.
+    // Entity e0 has an empty value.
+    // Entity e1 has EntityCharacterLimit characters + a reference to e0 - it's
+    // still fine.
+    // Entity e2 references e1 two times - it should exceed the limit
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e0 ''>"
+                "<!ENTITY e1 '" + QByteArray(EntityCharacterLimit, 'A') + "&e0;'>"
+                "<!ENTITY e2 '&e1;&e1;'>]>"
+                "<d>&e2;</d>";
+
+        QTest::newRow("empty_entity") << xml;
+    }
+
+    // Expansion with entity reference loop.
+    // Should be handled by the parser when substituting the entity in content
+    {
+        const QByteArray xml =
+                "<!DOCTYPE d [<!ENTITY e1 '&e2;'>"
+                "<!ENTITY e2 '&e1;'>]>"
+                "<d>&e2;</d>";
+
+        QTest::newRow("entity_loop") << xml;
+    }
+}
+
+void tst_QXmlSimpleReader::entityExpansionLimit()
+{
+    // Counts every expanded character the parser hands out, wherever it hands it
+    // out: as character data, as an attribute value, or as the value of a declared
+    // entity.
+    class ExpansionHandler : public QXmlDefaultHandler
+    {
+    public:
+        bool startElement(const QString &, const QString &, const QString &,
+                          const QXmlAttributes &atts) override
+        {
+            for (int i = 0; i < atts.length(); ++i)
+                expandedCharacters += atts.value(i).size();
+            return true;
+        }
+
+        bool characters(const QString &ch) override
+        {
+            expandedCharacters += ch.size();
+            return true;
+        }
+
+        bool internalEntityDecl(const QString &, const QString &value) override
+        {
+            expandedCharacters += value.size();
+            return true;
+        }
+
+        bool fatalError(const QXmlParseException &exception) override
+        {
+            errorMessage = exception.message();
+            return false;
+        }
+
+        bool attributeDecl(const QString &, const QString &, const QString &,
+                           const QString &, const QString &) override
+        {
+            attDeclCalled = true;
+            return true;
+        }
+
+        qsizetype expandedCharacters = 0;
+        QString errorMessage;
+        bool attDeclCalled = false;
+    };
+
+    static constexpr qsizetype expansionSanityBound = EntityCharacterLimit * 2;
+
+    QFETCH(QByteArray, xml);
+
+    QBuffer buffer(&xml);
+    QVERIFY(buffer.open(QIODevice::ReadOnly));
+    QXmlInputSource source(&buffer);
+
+    ExpansionHandler handler;
+    QXmlSimpleReader reader;
+    reader.setContentHandler(&handler);
+    reader.setErrorHandler(&handler);
+    reader.setDeclHandler(&handler);
+
+    QVERIFY(!reader.parse(source));
+    QVERIFY(!handler.errorMessage.isEmpty());
+    QVERIFY(!handler.attDeclCalled);
+    QVERIFY2(handler.expandedCharacters <= expansionSanityBound,
+             qPrintable(QString::fromLatin1("Expanded %1 characters, which is more than the "
+                                            "sanity bound of %2.")
+                                .arg(handler.expandedCharacters)
+                                .arg(expansionSanityBound)));
+}
+
+void tst_QXmlSimpleReader::entityExpansionLimitEntityResolver_data()
+{
+    QTest::addColumn<QByteArray>("xml");
+    QTest::addColumn<bool>("expectSuccess");
+
+    // The internal entity "outer" references the external parsed entity
+    // "ext", which in turn references the internal entity "e1" twice.
+    // The references to e1 come from the text of the external entity, so they
+    // were not counted as a part of the value of "outer", and the full size of
+    // e1 has to be added for each of them.
+    // The expanded size of "outer" is 5 ("&ext;") + 2 * e1.size()
+
+    const QByteArray xmlStart =
+            "<!DOCTYPE d ["
+            "<!ENTITY ext SYSTEM 'ext.ent'>"
+            "<!ENTITY e1 '";
+
+    const QByteArray withinLimit = QByteArray(EntityCharacterLimit / 2 - 3, 'A');
+    const QByteArray aboveLimit = QByteArray(EntityCharacterLimit / 2, 'A');
+
+    const QByteArray xmlEnd =
+            "'>"
+            "<!ENTITY outer '&ext;'>"
+            "]><d>&outer;</d>";
+
+    // 5 + 2 * (EntityCharacterLimit / 2 - 3) == EntityCharacterLimit - 1
+    QTest::newRow("within_limit") << xmlStart + withinLimit + xmlEnd << true;
+
+    // 5 + 2 * (EntityCharacterLimit / 2) == EntityCharacterLimit + 5.
+    QTest::newRow("exceeds_limit") << xmlStart + aboveLimit + xmlEnd << false;
+}
+
+void tst_QXmlSimpleReader::entityExpansionLimitEntityResolver()
+{
+    class ExternalEntityHandler : public QXmlDefaultHandler
+    {
+    public:
+        explicit ExternalEntityHandler(const QByteArray &externalEntity)
+            : externalEntityData(externalEntity)
+        {
+        }
+
+        bool resolveEntity(const QString &, const QString &systemId,
+                           QXmlInputSource *&ret) override
+        {
+            ++resolveCount;
+            if (systemId == QLatin1String("ext.ent")) {
+                externalEntityBuffer.close();
+                externalEntityBuffer.setData(externalEntityData);
+                externalEntityBuffer.open(QIODevice::ReadOnly);
+                ret = new QXmlInputSource(&externalEntityBuffer);
+            }
+            return true;
+        }
+
+        bool characters(const QString &ch) override
+        {
+            expandedCharacters += ch.size();
+            return true;
+        }
+
+        bool fatalError(const QXmlParseException &exception) override
+        {
+            errorMessage = exception.message();
+            return false;
+        }
+
+        QByteArray externalEntityData;
+        QBuffer externalEntityBuffer;
+        int resolveCount = 0;
+        qsizetype expandedCharacters = 0;
+        QString errorMessage;
+    };
+
+    QFETCH(QByteArray, xml);
+    QFETCH(const bool, expectSuccess);
+
+    QBuffer buffer(&xml);
+    QVERIFY(buffer.open(QIODevice::ReadOnly));
+    QXmlInputSource source(&buffer);
+
+    ExternalEntityHandler handler("&e1;&e1;");
+    QXmlSimpleReader reader;
+    reader.setContentHandler(&handler);
+    reader.setErrorHandler(&handler);
+    reader.setEntityResolver(&handler);
+
+    QCOMPARE(reader.parse(source), expectSuccess);
+    QCOMPARE(handler.errorMessage.isEmpty(), expectSuccess);
+    QCOMPARE_LE(handler.expandedCharacters, EntityCharacterLimit);
+    QCOMPARE(handler.resolveCount, 1);
+}
+
+void tst_QXmlSimpleReader::entityExpansionProperty_data()
+{
+    QTest::addColumn<qint64>("limit");
+    QTest::addColumn<qint64>("expectedLimit");
+    QTest::addColumn<int>("entityLength");
+    QTest::addColumn<bool>("wellFormed");
+
+    QTest::newRow("large_limit_valid_length") << qint64(8192) << qint64(8192) << 8000 << true;
+    QTest::newRow("small_limit_invalid_length") << qint64(32) << qint64(32) << 64 << false;
+    QTest::newRow("zero_limit_uses_default") << qint64(0) << qint64(4096) << 5000 << false;
+    QTest::newRow("negative_limit_uses_default") << qint64(-1) << qint64(4096) << 4000 << true;
+    if constexpr (sizeof(qintptr) > sizeof(int)) {
+        QTest::newRow("too_large_limit_uses_default")
+                << qint64(std::numeric_limits<int>::max()) + 1 << qint64(4096) << 5000 << false;
+    }
+}
+
+void tst_QXmlSimpleReader::entityExpansionProperty()
+{
+    QFETCH(const qint64, limit);
+    QFETCH(const qint64, expectedLimit);
+    QFETCH(const int, entityLength);
+    QFETCH(const bool, wellFormed);
+
+    constexpr const char *propName = "http://qt-project.org/xml/properties/entity-expansion-limit";
+
+    QXmlSimpleReader reader;
+
+    QVERIFY(reader.hasProperty(QLatin1String(propName)));
+
+    bool ok = false;
+    void *value = reader.property(QLatin1String(propName), &ok);
+    QVERIFY(ok);
+    QCOMPARE(reinterpret_cast<qintptr>(value), qintptr(4096));
+
+    reader.setProperty(QLatin1String(propName), reinterpret_cast<void *>(qintptr(limit)));
+
+    // verify the limit
+    ok = false;
+    value = reader.property(QLatin1String(propName), &ok);
+    QVERIFY(ok);
+    QCOMPARE(reinterpret_cast<qintptr>(value), qintptr(expectedLimit));
+
+    QByteArray xml =
+            "<!DOCTYPE d [<!ENTITY e '" + QByteArray(entityLength, 'A') + "'>]><d>&e;</d>";
+
+    QBuffer buffer(&xml);
+    QVERIFY(buffer.open(QIODevice::ReadOnly));
+    QXmlInputSource source(&buffer);
+
+    QCOMPARE(reader.parse(source), wellFormed);
 }
 
 QTEST_MAIN(tst_QXmlSimpleReader)

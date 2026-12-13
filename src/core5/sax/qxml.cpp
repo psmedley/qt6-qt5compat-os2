@@ -17,6 +17,8 @@
 #include <QtCore/qvarlengtharray.h>
 #include <qdebug.h>
 
+#include <climits>
+
 #ifdef Q_CC_BOR // borland 6 finds bogus warnings when building this file in uic3
 #    pragma warn -8080
 #endif
@@ -202,8 +204,8 @@ public:
 
     QString str;
     const QChar *unicode;
-    int pos;
-    int length;
+    qsizetype pos;
+    qsizetype length;
     bool nextReturnedEndOfData;
 #if QT_CONFIG(textcodec)
     QTextDecoder *encMapper;
@@ -390,6 +392,21 @@ QXmlLocator::~QXmlLocator()
     number available.
 */
 
+/*
+    The public API returns position as int.
+    Returns the value + 1, since human-readable line and column numbers start
+    from 1.
+
+    Report -1 if the value does not fit into the int range, in line with the
+    columnNumber() and lineNumber() docs.
+*/
+static int reportedPosition(qsizetype position)
+{
+    if (position >= INT_MAX - 1)
+        return -1;
+    return int(position + 1);
+}
+
 class QXmlSimpleReaderLocator : public QXmlLocator
 {
 public:
@@ -403,11 +420,11 @@ public:
 
     int columnNumber() const override
     {
-        return (reader->d_ptr->columnNr == -1 ? -1 : reader->d_ptr->columnNr + 1);
+        return (reader->d_ptr->columnNr == -1 ? -1 : reportedPosition(reader->d_ptr->columnNr));
     }
     int lineNumber() const override
     {
-        return (reader->d_ptr->lineNr == -1 ? -1 : reader->d_ptr->lineNr + 1);
+        return (reader->d_ptr->lineNr == -1 ? -1 : reportedPosition(reader->d_ptr->lineNr));
     }
 
 private:
@@ -533,7 +550,7 @@ QString QXmlNamespaceSupport::uri(const QString& prefix) const
 void QXmlNamespaceSupport::splitName(const QString& qname, QString& prefix,
                                      QString& localname) const
 {
-    int pos = qname.indexOf(QLatin1Char(':'));
+    auto pos = qname.indexOf(u':');
     if (pos == -1)
         pos = qname.size();
 
@@ -562,14 +579,10 @@ void QXmlNamespaceSupport::processName(const QString& qname,
         bool isAttribute,
         QString& nsuri, QString& localname) const
 {
-    int len = qname.size();
-    const QChar *data = qname.constData();
-    for (int pos = 0; pos < len; ++pos) {
-        if (data[pos] == QLatin1Char(':')) {
-            nsuri = uri(qname.left(pos));
-            localname = qname.mid(pos + 1);
-            return;
-        }
+    if (const auto pos = qname.indexOf(u':'); pos >= 0) {
+        nsuri = uri(qname.left(pos));
+        localname = qname.mid(pos + 1);
+        return;
     }
 
     // there was no ':'
@@ -732,6 +745,9 @@ QXmlAttributes::~QXmlAttributes()
 */
 int QXmlAttributes::index(const QString& qName) const
 {
+#if QT_POINTER_SIZE != 4
+    Q_PRE(attList.size() <= INT_MAX);
+#endif
     for (int i = 0; i < attList.size(); ++i) {
         if (attList.at(i).qname == qName)
             return i;
@@ -743,6 +759,9 @@ int QXmlAttributes::index(const QString& qName) const
   */
 int QXmlAttributes::index(QLatin1String qName) const
 {
+#if QT_POINTER_SIZE != 4
+    Q_PRE(attList.size() <= INT_MAX);
+#endif
     for (int i = 0; i < attList.size(); ++i) {
         if (attList.at(i).qname == qName)
             return i;
@@ -763,6 +782,9 @@ int QXmlAttributes::index(QLatin1String qName) const
 */
 int QXmlAttributes::index(const QString& uri, const QString& localPart) const
 {
+#if QT_POINTER_SIZE != 4
+    Q_PRE(attList.size() <= INT_MAX);
+#endif
     for (int i = 0; i < attList.size(); ++i) {
         const Attribute &att = attList.at(i);
         if (att.uri == uri && att.localname == localPart)
@@ -931,6 +953,8 @@ void QXmlAttributes::clear()
 */
 void QXmlAttributes::append(const QString &qName, const QString &uri, const QString &localPart, const QString &value)
 {
+    Q_PRE(attList.size() < INT_MAX);
+
     Attribute att;
     att.qname = qName;
     att.uri = uri;
@@ -998,7 +1022,7 @@ void QXmlInputSource::init()
 {
     d = new QXmlInputSourcePrivate;
 
-    QT_TRY {
+    try {
         d->inputDevice = nullptr;
         d->inputStream = nullptr;
 
@@ -1011,9 +1035,9 @@ void QXmlInputSource::init()
         d->encodingDeclBytes.clear();
         d->encodingDeclChars.clear();
         d->lookingForEncodingDecl = true;
-    } QT_CATCH(...) {
+    } catch (...) {
         delete(d);
-        QT_RETHROW;
+        throw;
     }
 }
 
@@ -1194,7 +1218,7 @@ void QXmlInputSource::fetchData()
             if (d->inputStream && d->inputStream->string()) {
                 QString *s = d->inputStream->string();
                 rawData = QByteArray(reinterpret_cast<const char *>(s->constData()),
-                                     int(s->size() * sizeof(QChar)));
+                                     s->size() * qsizetype(sizeof(QChar)));
             }
         } else if (device->isOpen() || device->open(QIODevice::ReadOnly)) {
             rawData.resize(BufferSize);
@@ -1218,18 +1242,18 @@ static QString extractEncodingDecl(const QString &text, bool *needMoreText)
 {
     *needMoreText = false;
 
-    int l = text.size();
-    const QLatin1String snip("<?xml", std::min(l, 5));
+    qsizetype l = text.size();
+    const QLatin1String snip("<?xml", std::min(l, qsizetype(5)));
     if (l > 0 && !text.startsWith(snip))
         return QString();
 
-    int endPos = text.indexOf(QLatin1Char('>'));
+    qsizetype endPos = text.indexOf(QLatin1Char('>'));
     if (endPos == -1) {
         *needMoreText = l < 255; // we won't look forever
         return QString();
     }
 
-    int pos = text.indexOf(QLatin1String("encoding"));
+    qsizetype pos = text.indexOf(QLatin1String("encoding"));
     if (pos == -1 || pos >= endPos)
         return QString();
 
@@ -2426,16 +2450,19 @@ inline bool QXmlSimpleReaderPrivate::atEnd()
 
 inline void QXmlSimpleReaderPrivate::stringClear()
 {
-    stringValueLen = 0; stringArrayPos = 0;
+    stringValue.resize(0);
+    stringArrayPos = 0;
 }
 inline void QXmlSimpleReaderPrivate::nameClear()
 {
-    nameValueLen = 0; nameArrayPos = 0;
+    nameValue.resize(0);
+    nameArrayPos = 0;
 }
 
 inline void QXmlSimpleReaderPrivate::refClear()
 {
-    refValueLen = 0; refArrayPos = 0;
+    refValue.resize(0);
+    refArrayPos = 0;
 }
 
 QXmlSimpleReaderPrivate::QXmlSimpleReaderPrivate(QXmlSimpleReader *reader)
@@ -2845,6 +2872,20 @@ QXmlReader::~QXmlReader()
 
     Note that this class is now deprecated, please use QXmlStreamReader or
     QDomDocument for reading XML files.
+
+    \section1 Entity expansion limit
+
+    QXmlSimpleReader enforces a limit of \c {4096} characters when expanding
+    general and parameter entities. If any entity expands past this limit, the
+    document is considered to be malformed, and an error is raised. This limit
+    can be adjusted using the
+    \e {http://qt-project.org/xml/properties/entity-expansion-limit} property.
+
+    See \l {QXmlSimpleReader::}{setProperty()} for an example of how to apply
+    a new limit.
+
+    \note This limit is only applicable to the internal entities. Use
+    QXmlEntityResolver to handle external entities.
 */
 
 static inline bool is_S(QChar ch)
@@ -3019,27 +3060,81 @@ bool QXmlSimpleReader::hasFeature(const QString& name) const
     }
 }
 
-/*! \reimp
+constexpr const char *SaxEntityExpansionLimitProperty =
+        "http://qt-project.org/xml/properties/entity-expansion-limit";
+
+/*!
+    \reimp
+
+    Returns the value of the property \a name and sets \a ok to \c {true} if the
+    property exists. Otherwise sets \a ok to \c {false} and returns \c nullptr.
+
+    The only supported property is
+    \e {http://qt-project.org/xml/properties/entity-expansion-limit}. The
+    returned value is not a pointer to the limit, but the limit itself, stored
+    in the \c {void *}. Convert it back to an integer using \l qintptr, and
+    never dereference it.
+
+    \code
+    QXmlSimpleReader reader;
+    bool ok = false;
+    void *value =
+        reader.property("http://qt-project.org/xml/properties/entity-expansion-limit", &ok);
+    if (ok) {
+        const qintptr limit = reinterpret_cast<qintptr>(value);
+        qDebug() << "The entity expansion limit is" << limit;
+    }
+    \endcode
 */
-void* QXmlSimpleReader::property(const QString&, bool *ok) const
+void* QXmlSimpleReader::property(const QString &name, bool *ok) const
 {
+    if (name == QLatin1String(SaxEntityExpansionLimitProperty)) {
+        if (ok)
+            *ok = true;
+        Q_D(const QXmlSimpleReader);
+        return reinterpret_cast<void *>(qintptr(d->entityCharacterLimit));
+    }
+
     if (ok)
         *ok = false;
     return nullptr;
 }
 
-/*! \reimp
+/*!
+    \reimp
+
+    Sets the property \a name to \a value.
+
+    The only supported property is
+    \e {http://qt-project.org/xml/properties/entity-expansion-limit}. The
+    input value is not a pointer to the limit, but the limit itself, converted
+    to \c {void *} via \l qintptr. Values that are not positive or do not fit
+    into an \c int are ignored.
+
+    \code
+    QXmlSimpleReader reader;
+    const qintptr limit = 1024;
+    reader.setProperty("http://qt-project.org/xml/properties/entity-expansion-limit",
+                       reinterpret_cast<void *>(limit));
+    \endcode
 */
-void QXmlSimpleReader::setProperty(const QString&, void*)
+void QXmlSimpleReader::setProperty(const QString &name, void *value)
 {
+    if (name == QLatin1String(SaxEntityExpansionLimitProperty)) {
+        const qintptr limit = reinterpret_cast<qintptr>(value);
+        if (limit > 0 && limit <= INT_MAX) {
+            Q_D(QXmlSimpleReader);
+            d->entityCharacterLimit = int(limit);
+        }
+    }
 }
 
 /*!
     \reimp
 */
-bool QXmlSimpleReader::hasProperty(const QString&) const
+bool QXmlSimpleReader::hasProperty(const QString &name) const
 {
-    return false;
+    return name == QLatin1String(SaxEntityExpansionLimitProperty);
 }
 
 /*!
@@ -3196,9 +3291,7 @@ bool QXmlSimpleReader::parse(const QXmlInputSource *input, bool incremental)
 {
     Q_D(QXmlSimpleReader);
 
-    d->literalEntitySizes.clear();
-    d->referencesToOtherEntities.clear();
-    d->expandedSizes.clear();
+    d->includedParameterEntitySize = 0;
 
     if (incremental) {
         d->initIncrementalParsing();
@@ -3967,6 +4060,15 @@ bool QXmlSimpleReaderPrivate::processElementAttribute()
     const QString &name = QXmlSimpleReaderPrivate::name();
     const QString &string = QXmlSimpleReaderPrivate::string();
 
+    auto tryAppend = [this](const QString &qName, const QString &uri,
+                            const QString &localPart, const QString &value) {
+        if (attList.length() < INT_MAX) {
+            attList.append(qName, uri, localPart, value);
+            return true;
+        }
+        return false;
+    };
+
     // add the attribute to the list
     if (useNamespaces) {
         // is it a namespace declaration?
@@ -3978,7 +4080,11 @@ bool QXmlSimpleReaderPrivate::processElementAttribute()
                 // according to http://www.w3.org/2000/xmlns/, the "prefix"
                 // xmlns maps to the namespace name
                 // http://www.w3.org/2000/xmlns/
-                attList.append(name, QLatin1String("http://www.w3.org/2000/xmlns/"), lname, string);
+                if (!tryAppend(name, QLatin1String("http://www.w3.org/2000/xmlns/"),
+                               lname, string)) {
+                    reportParseError(QLatin1String(XMLERR_ERRORPARSINGELEMENT));
+                    return false;
+                }
             }
             // call the handler for prefix mapping
             if (contentHnd) {
@@ -3990,11 +4096,17 @@ bool QXmlSimpleReaderPrivate::processElementAttribute()
         } else {
             // no namespace delcaration
             namespaceSupport.processName(name, true, uri, lname);
-            attList.append(name, uri, lname, string);
+            if (!tryAppend(name, uri, lname, string)) {
+                reportParseError(QLatin1String(XMLERR_ERRORPARSINGELEMENT));
+                return false;
+            }
         }
     } else {
         // no namespace support
-        attList.append(name, uri, lname, string);
+        if (!tryAppend(name, uri, lname, string)) {
+            reportParseError(QLatin1String(XMLERR_ERRORPARSINGELEMENT));
+            return false;
+        }
     }
     return true;
 }
@@ -4314,7 +4426,7 @@ QXmlSimpleReaderPrivate::FrameParseResult QXmlSimpleReaderPrivate::parseContentF
 
 bool QXmlSimpleReaderPrivate::reportEndEntities()
 {
-    int count = (int)xmlRefStack.size();
+    qsizetype count = xmlRefStack.size();
     while (count != 0 && xmlRefStack.top().isEmpty()) {
         if (contentHnd) {
             if (reportWhitespaceCharData || !string().simplified().isEmpty()) {
@@ -5204,12 +5316,14 @@ bool QXmlSimpleReaderPrivate::parsePEReference()
             case Name:
                 {
                     bool skipIt = true;
+                    ExpansionCheck check = ExpansionCheck::None;
                     QString xmlRefString;
 
                     QMap<QString,QString>::Iterator it;
                     it = parameterEntities.find(ref());
                     if (it != parameterEntities.end()) {
                         skipIt = false;
+                        check = ExpansionCheck::ParameterEntity;
                         xmlRefString = *it;
                     } else if (entityRes) {
                         QMap<QString,QXmlSimpleReaderPrivate::ExternParameterEntity>::Iterator it2;
@@ -5248,12 +5362,33 @@ bool QXmlSimpleReaderPrivate::parsePEReference()
                     } else {
                         if (parsePEReference_context == InEntityValue) {
                             // Included in literal
+                            // Check that the overall size does not exceed the
+                            // expansion limit right here, instead of doing the
+                            // full expansion. Note that all the nested
+                            // parameter entities are already expanded here, so
+                            // xmlRefString contains only literals or general
+                            // entities.
+                            includedParameterEntitySize += xmlRefString.size();
+                            if (includedParameterEntitySize > entityCharacterLimit) {
+                                reportParseError(QString::fromLatin1(
+                                        "Expanding the XML entity \"%%1\" makes the enclosing "
+                                        "entity value exceed the limit of %2 characters.")
+                                        .arg(ref(), QString::number(entityCharacterLimit)));
+                                return false;
+                            }
                             if (!insertXmlRef(xmlRefString, ref(), true))
                                 return false;
                         } else if (parsePEReference_context == InDTD) {
                             // Included as PE
-                            if (!insertXmlRef(QLatin1Char(' ') + xmlRefString + QLatin1Char(' '), ref(), false))
+                            // The replacement text is parsed again, and can
+                            // expand further parameter entities and general
+                            // entities, so count it like a general entity.
+                            // The external entities are not counted, same as
+                            // for general entities.
+                            if (!insertXmlRef(QLatin1Char(' ') + xmlRefString + QLatin1Char(' '),
+                                              ref(), false, check)) {
                                 return false;
+                            }
                         }
                     }
                 }
@@ -6281,66 +6416,60 @@ QXmlSimpleReaderPrivate::FrameParseResult QXmlSimpleReaderPrivate::parseChoiceSe
     return FrameParseResult::Failed;
 }
 
-bool QXmlSimpleReaderPrivate::isExpandedEntityValueTooLarge(QString *errorMessage)
+/*
+    Called before the value \a value of the entity \a name is inserted for
+    parsing. The entity is either an internal general entity, or an internal
+    parameter entity included in the DTD. Accumulates the expanded size of the
+    outermost such entity that is currently being expanded. Returns \c true and
+    sets \a errorMessage if that size exceeds entityCharacterLimit.
+
+    The size is counted like the expanded value of the outermost entity: every
+    reference to such an entity is replaced by the value of that entity. All
+    other references (unknown entities, standard entities, and character
+    references) are counted with their literal size.
+
+    Since the size is accumulated while the entities are being expanded, it
+    does not depend on the order in which the entities were declared, and it
+    covers every place where the entities are expanded (content, attribute
+    values, the DTD itself, and default attribute values in the DTD).
+*/
+bool QXmlSimpleReaderPrivate::addToExpandedEntitySize(const QString &name, const QString &value,
+                                                      ExpansionCheck entityType,
+                                                      QString *errorMessage)
 {
-    QString entityNameBuffer;
+    // Find the closest entity that is being expanded and counts towards the
+    // limit. The entity that contains this reference is still on the stack,
+    // even if the reference is at the very end of its value, because the stack
+    // is only popped when the next character is read.
+    qsizetype i = xmlRefStack.size() - 1;
+    while (i >= 0 && xmlRefStack.at(i).check == ExpansionCheck::None)
+        --i;
 
-    // For every entity, check how many times all entity names were referenced in its value.
-    for (QMap<QString,QString>::const_iterator toSearchIt = entities.constBegin();
-         toSearchIt != entities.constEnd();
-         ++toSearchIt) {
-        const QString &toSearch = toSearchIt.key();
-
-        // Don't check the same entities twice.
-        if (!literalEntitySizes.contains(toSearch)) {
-            // The amount of characters that weren't entity names, but literals, like 'X'.
-            QString leftOvers = entities.value(toSearch);
-            // How many times was entityName referenced by toSearch?
-            for (QMap<QString,QString>::const_iterator referencedIt = entities.constBegin();
-                 referencedIt != entities.constEnd();
-                 ++referencedIt) {
-                const QString &entityName = referencedIt.key();
-
-                for (int i = 0; i < leftOvers.size() && i != -1; ) {
-                    entityNameBuffer = QLatin1Char('&') + entityName + QLatin1Char(';');
-
-                    i = leftOvers.indexOf(entityNameBuffer, i);
-                    if (i != -1) {
-                        leftOvers.remove(i, entityName.size() + 2);
-                        // The entityName we're currently trying to find was matched in this string; increase our count.
-                        ++referencesToOtherEntities[toSearch][entityName];
-                    }
-                }
-            }
-            literalEntitySizes[toSearch] = leftOvers.size();
-        }
+    if (i < 0) {
+        // This is the outermost entity, start counting.
+        expandedEntityName =
+                entityType == ExpansionCheck::ParameterEntity ? QLatin1Char('%') + name : name;
+        expandedEntitySize = value.size();
+    } else if (i == xmlRefStack.size() - 1) {
+        // The reference ("&name;" or "%name;") is a part of the value of the
+        // enclosing entity, so it was already counted. Replace it with the
+        // value.
+        expandedEntitySize += value.size() - (name.size() + 2);
+    } else {
+        // The reference comes from an entity that does not count towards the
+        // limit (e.g. an external entity) included by the enclosing entity, so
+        // it was not counted.
+        expandedEntitySize += value.size();
     }
 
-    for (QHash<QString, QHash<QString, int> >::const_iterator entityIt = referencesToOtherEntities.constBegin();
-         entityIt != referencesToOtherEntities.constEnd();
-         ++entityIt) {
-        const QString &entity = entityIt.key();
-
-        QHash<QString, int>::iterator expandedIt = expandedSizes.find(entity);
-        if (expandedIt == expandedSizes.end()) {
-            expandedIt = expandedSizes.insert(entity, literalEntitySizes.value(entity));
-            for (QHash<QString, int>::const_iterator referenceIt = entityIt->constBegin();
-                 referenceIt != entityIt->constEnd();
-                 ++referenceIt) {
-                const QString &referenceTo = referenceIt.key();
-                const int references = referencesToOtherEntities.value(entity).value(referenceTo);
-                // The total size of an entity's value is the expanded size of all of its referenced entities, plus its literal size.
-                *expandedIt += expandedSizes.value(referenceTo) * references + literalEntitySizes.value(referenceTo) * references;
-            }
-
-            if (*expandedIt > entityCharacterLimit) {
-                if (errorMessage) {
-                    *errorMessage = QString::fromLatin1("The XML entity \"%1\" expands to a string that is too large to process (%2 characters > %3).")
-                        .arg(entity, QString::number(*expandedIt), QString::number(entityCharacterLimit));
-                }
-                return true;
-            }
+    if (expandedEntitySize > entityCharacterLimit) {
+        if (errorMessage) {
+            *errorMessage = QString::fromLatin1("The XML entity \"%1\" expands to a string that "
+                                                "is too large to process (%2 characters > %3).")
+                    .arg(expandedEntityName, QString::number(expandedEntitySize),
+                         QString::number(entityCharacterLimit));
         }
+        return true;
     }
     return false;
 }
@@ -6421,12 +6550,6 @@ bool QXmlSimpleReaderPrivate::parseEntityDecl()
         switch (state) {
             case EValue:
                 if ( !entityExist(name())) {
-                    QString errorMessage;
-                    if (isExpandedEntityValueTooLarge(&errorMessage)) {
-                        reportParseError(errorMessage);
-                        return false;
-                    }
-
                     entities.insert(name(), string());
                     if (declHnd) {
                         if (!declHnd->internalEntityDecl(name(), string())) {
@@ -6704,6 +6827,7 @@ bool QXmlSimpleReaderPrivate::parseEntityValue()
         switch (state) {
             case Dq:
             case Sq:
+                includedParameterEntitySize = 0;
                 stringClear();
                 next();
                 break;
@@ -7278,13 +7402,13 @@ bool QXmlSimpleReaderPrivate::processReference()
             switch (parseReference_context) {
                 case InContent:
                     // Included
-                    if (!insertXmlRef(*it, reference, false))
+                    if (!insertXmlRef(*it, reference, false, ExpansionCheck::GeneralEntity))
                         return false;
                     parseReference_charDataRead = false;
                     break;
                 case InAttributeValue:
                     // Included in literal
-                    if (!insertXmlRef(*it, reference, true))
+                    if (!insertXmlRef(*it, reference, true, ExpansionCheck::GeneralEntity))
                         return false;
                     parseReference_charDataRead = false;
                     break;
@@ -7292,9 +7416,8 @@ bool QXmlSimpleReaderPrivate::processReference()
                     {
                         // Bypassed
                         stringAddC(QLatin1Char('&'));
-                        for (int i=0; i<(int)reference.size(); i++) {
-                            stringAddC(reference[i]);
-                        }
+                        for (const QChar c : std::as_const(reference))
+                            stringAddC(c);
                         stringAddC(QLatin1Char(';'));
                         parseReference_charDataRead = true;
                     }
@@ -7314,9 +7437,8 @@ bool QXmlSimpleReaderPrivate::processReference()
                 if (parseReference_context == InEntityValue) {
                     // Bypassed
                     stringAddC(QLatin1Char('&'));
-                    for (int i=0; i<(int)reference.size(); i++) {
-                        stringAddC(reference[i]);
-                    }
+                    for (const QChar c : std::as_const(reference))
+                        stringAddC(c);
                     stringAddC(QLatin1Char(';'));
                     parseReference_charDataRead = true;
                 } else {
@@ -7397,9 +7519,8 @@ bool QXmlSimpleReaderPrivate::processReference()
                         {
                             // Bypassed
                             stringAddC(QLatin1Char('&'));
-                            for (int i=0; i<(int)reference.size(); i++) {
-                                stringAddC(reference[i]);
-                            }
+                            for (const QChar c : std::as_const(reference))
+                                stringAddC(c);
                             stringAddC(QLatin1Char(';'));
                             parseReference_charDataRead = true;
                         }
@@ -7477,20 +7598,31 @@ bool QXmlSimpleReaderPrivate::parseString()
   This private function inserts and reports an entity substitution. The
   substituted string is \a data and the name of the entity reference is \a
   name. If \a inLiteral is true, the entity is IncludedInLiteral (i.e., " and '
-  must be quoted. Otherwise they are not quoted.
+  must be quoted. Otherwise they are not quoted. Unless \a check is
+  ExpansionCheck::None, the size of the substitution is checked against the
+  expansion limit.
 
   This function returns \c false on error.
 */
-bool QXmlSimpleReaderPrivate::insertXmlRef(const QString &data, const QString &name, bool inLiteral)
+bool QXmlSimpleReaderPrivate::insertXmlRef(const QString &data, const QString &name, bool inLiteral,
+                                           ExpansionCheck check)
 {
+    if (check != ExpansionCheck::None) {
+        QString errorMessage;
+        if (addToExpandedEntitySize(name, data, check, &errorMessage)) {
+            reportParseError(errorMessage);
+            return false;
+        }
+    }
     if (inLiteral) {
         QString tmp = data;
-        xmlRefStack.push(XmlRef(name, tmp.replace(QLatin1Char('\"'),
-                            QLatin1String("&quot;")).replace(QLatin1Char('\''), QLatin1String("&apos;"))));
+        xmlRefStack.push(XmlRef(name, tmp.replace(QLatin1Char('\"'), QLatin1String("&quot;"))
+                                         .replace(QLatin1Char('\''), QLatin1String("&apos;")),
+                                check));
     } else {
-        xmlRefStack.push(XmlRef(name, data));
+        xmlRefStack.push(XmlRef(name, data, check));
     }
-    int n = qMax(parameterEntities.size(), entities.size());
+    qsizetype n = qMax(parameterEntities.size(), entities.size());
     if (xmlRefStack.size() > n+1) {
         // recursive entities
         reportParseError(QLatin1String(XMLERR_RECURSIVEENTITIES));
@@ -7510,7 +7642,7 @@ bool QXmlSimpleReaderPrivate::insertXmlRef(const QString &data, const QString &n
 */
 void QXmlSimpleReaderPrivate::next()
 {
-    int count = xmlRefStack.size();
+    qsizetype count = xmlRefStack.size();
     while (count != 0) {
         if (xmlRefStack.top().isEmpty()) {
             xmlRefStack.pop_back();
@@ -7629,12 +7761,12 @@ void QXmlSimpleReaderPrivate::reportParseError(const QString& error)
     this->error = error;
     if (errorHnd) {
         if (this->error.isNull()) {
-            const QXmlParseException ex(QLatin1String(XMLERR_OK), columnNr+1, lineNr+1,
-                                        thisPublicId, thisSystemId);
+            const QXmlParseException ex(QLatin1String(XMLERR_OK), reportedPosition(columnNr),
+                                        reportedPosition(lineNr), thisPublicId, thisSystemId);
             errorHnd->fatalError(ex);
         } else {
-            const QXmlParseException ex(this->error, columnNr+1, lineNr+1,
-                                        thisPublicId, thisSystemId);
+            const QXmlParseException ex(this->error, reportedPosition(columnNr),
+                                        reportedPosition(lineNr), thisPublicId, thisSystemId);
             errorHnd->fatalError(ex);
         }
     }
@@ -7688,47 +7820,47 @@ void QXmlSimpleReaderPrivate::pushParseState(ParseFunction function, int state)
     parseStack->push(ps);
 }
 
-inline static void updateValue(QString &value, const QChar *array, int &arrayPos, int &valueLen)
+inline static void updateValue(QString &value, const QChar *array, int &arrayPos)
 {
-    value.resize(valueLen + arrayPos);
-    memcpy(value.data() + valueLen, array, arrayPos * sizeof(QChar));
-    valueLen += arrayPos;
+    const auto sz = value.size();
+    value.resize(sz + arrayPos);
+    memcpy(value.data() + sz, array, arrayPos * sizeof(QChar));
     arrayPos = 0;
 }
 
 // use buffers instead of QString::operator+= when single characters are read
 const QString& QXmlSimpleReaderPrivate::string()
 {
-    updateValue(stringValue, stringArray, stringArrayPos, stringValueLen);
+    updateValue(stringValue, stringArray, stringArrayPos);
     return stringValue;
 }
 const QString& QXmlSimpleReaderPrivate::name()
 {
-    updateValue(nameValue, nameArray, nameArrayPos, nameValueLen);
+    updateValue(nameValue, nameArray, nameArrayPos);
     return nameValue;
 }
 const QString& QXmlSimpleReaderPrivate::ref()
 {
-    updateValue(refValue, refArray, refArrayPos, refValueLen);
+    updateValue(refValue, refArray, refArrayPos);
     return refValue;
 }
 
 void QXmlSimpleReaderPrivate::stringAddC(QChar ch)
 {
     if (stringArrayPos == 256)
-        updateValue(stringValue, stringArray, stringArrayPos, stringValueLen);
+        updateValue(stringValue, stringArray, stringArrayPos);
     stringArray[stringArrayPos++] = ch;
 }
 void QXmlSimpleReaderPrivate::nameAddC(QChar ch)
 {
     if (nameArrayPos == 256)
-        updateValue(nameValue, nameArray, nameArrayPos, nameValueLen);
+        updateValue(nameValue, nameArray, nameArrayPos);
     nameArray[nameArrayPos++] = ch;
 }
 void QXmlSimpleReaderPrivate::refAddC(QChar ch)
 {
     if (refArrayPos == 256)
-        updateValue(refValue, refArray, refArrayPos, refValueLen);
+        updateValue(refValue, refArray, refArrayPos);
     refArray[refArrayPos++] = ch;
 }
 
